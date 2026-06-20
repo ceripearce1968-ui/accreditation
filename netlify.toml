@@ -1,0 +1,250 @@
+import { useState, useRef } from 'react'
+import { supabase } from '../lib/supabase'
+import { accreditationByKey, statusOf, daysUntil, fmtDate } from '../lib/data'
+import { StatusBadge, ProgressBar } from '../components/ui'
+
+function relTime(ts) {
+  if (!ts) return ''
+  return new Date(ts).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+}
+
+export default function Detail({ accKey, state, allDocuments, userLabel, onBack, refresh }) {
+  const acc = accreditationByKey(accKey)
+  const checks = state?.checks || {}
+  const linkedDocs = state?.linkedDocs || []         // documents attached to THIS accreditation
+  const [notes, setNotes] = useState(state?.notes || '')
+  const [savingNotes, setSavingNotes] = useState(false)
+  const [notesSaved, setNotesSaved] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
+  const [uploadError, setUploadError] = useState('')
+  const [showPicker, setShowPicker] = useState(false)
+  const fileInput = useRef(null)
+
+  const total = acc.docs.length
+  const done = acc.docs.reduce((n, _, i) => n + (checks[i]?.done ? 1 : 0), 0)
+  const pct = total ? Math.round((done / total) * 100) : 0
+  const status = statusOf(acc.expires_at)
+  const n = daysUntil(acc.expires_at)
+
+  // documents already linked here (to hide from the "attach existing" picker)
+  const linkedIds = new Set(linkedDocs.map((d) => d.id))
+  const available = (allDocuments || []).filter((d) => !linkedIds.has(d.id))
+
+  const lastUpdate = (() => {
+    let latest = null
+    Object.values(checks).forEach((c) => { if (c.at && (!latest || c.at > latest.at)) latest = c })
+    if (state?.notes_at && (!latest || state.notes_at > latest.at)) latest = { by: state.notes_by, at: state.notes_at }
+    return latest
+  })()
+
+  async function toggleCheck(i, checked) {
+    const { error } = await supabase.from('document_state').upsert(
+      { accreditation_key: accKey, doc_index: i, is_complete: checked, updated_by: userLabel, updated_at: new Date().toISOString() },
+      { onConflict: 'accreditation_key,doc_index' }
+    )
+    if (error) { setUploadError('Could not save that tick. Try again.'); return }
+    refresh()
+  }
+
+  async function saveNotes() {
+    setSavingNotes(true)
+    const { error } = await supabase.from('accreditation_notes').upsert(
+      { accreditation_key: accKey, notes, updated_by: userLabel, updated_at: new Date().toISOString() },
+      { onConflict: 'accreditation_key' }
+    )
+    setSavingNotes(false)
+    if (!error) { setNotesSaved(true); setTimeout(() => setNotesSaved(false), 1600); refresh() }
+  }
+
+  // Upload a NEW pdf into the shared library AND link it to this accreditation
+  async function handleFiles(fileList) {
+    setUploadError('')
+    const arr = Array.from(fileList)
+    if (arr.some((f) => f.type !== 'application/pdf')) {
+      setUploadError('PDF files only. Convert or export to PDF first.')
+      return
+    }
+    setUploading(true)
+    for (const file of arr) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_')
+      const path = `${Date.now()}-${safeName}`
+      const { error: upErr } = await supabase.storage
+        .from('accreditation-docs')
+        .upload(path, file, { contentType: 'application/pdf' })
+      if (upErr) { setUploadError('Upload failed: ' + upErr.message); continue }
+
+      const { data: docRow, error: docErr } = await supabase
+        .from('documents')
+        .insert({ title: file.name.replace(/\.pdf$/i, ''), file_name: file.name, file_path: path, uploaded_by: userLabel })
+        .select().single()
+      if (docErr || !docRow) { setUploadError('Saved file but could not record it.'); continue }
+
+      await supabase.from('document_links').insert({
+        document_id: docRow.id, accreditation_key: accKey, doc_index: null, linked_by: userLabel,
+      })
+    }
+    setUploading(false)
+    refresh()
+  }
+
+  // Link an EXISTING library document to this accreditation
+  async function linkExisting(documentId) {
+    const { error } = await supabase.from('document_links').insert({
+      document_id: documentId, accreditation_key: accKey, doc_index: null, linked_by: userLabel,
+    })
+    if (error && !error.message.includes('duplicate')) setUploadError('Could not attach that document.')
+    setShowPicker(false)
+    refresh()
+  }
+
+  // Remove the link only (keeps the document in the library & on other accreditations)
+  async function unlink(link_id) {
+    await supabase.from('document_links').delete().eq('id', link_id)
+    refresh()
+  }
+
+  async function openDoc(path) {
+    const { data, error } = await supabase.storage.from('accreditation-docs').createSignedUrl(path, 60)
+    if (!error && data?.signedUrl) window.open(data.signedUrl, '_blank')
+  }
+
+  return (
+    <div>
+      <button onClick={onBack} className="inline-flex items-center gap-1.5 text-sm font-semibold text-teal mb-4">← Back to dashboard</button>
+
+      <div className="flex justify-between items-start mb-7">
+        <div>
+          <h2 className="text-2xl font-extrabold tracking-tight text-navy">{acc.name}</h2>
+          <p className="text-muted text-sm mt-1">
+            Expires {fmtDate(acc.expires_at)} · {n === null ? 'no expiry date' : `${n} days remaining`}
+            {lastUpdate?.by && <> · last updated by <span className="font-semibold text-navy">{lastUpdate.by}</span></>}
+          </p>
+        </div>
+        <StatusBadge status={status} />
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-6 items-start">
+        {/* Checklist */}
+        <div className="bg-white border border-slate-200 rounded-2xl p-[22px]">
+          <h3 className="font-bold text-navy">Document checklist</h3>
+          <p className="text-[13px] text-muted mb-4">Tick items as you collect evidence. Saves automatically.</p>
+          <div>
+            {acc.docs.map((d, i) => {
+              const c = checks[i]
+              return (
+                <label key={i} className="flex gap-3 py-3.5 border-b border-slate-200 last:border-0 cursor-pointer">
+                  <input type="checkbox" checked={!!c?.done} onChange={(e) => toggleCheck(i, e.target.checked)}
+                    className="mt-0.5 w-[18px] h-[18px] accent-teal cursor-pointer flex-shrink-0" />
+                  <div>
+                    <div className={`text-sm font-semibold leading-tight ${c?.done ? 'text-muted line-through' : 'text-navy'}`}>{d[0]}</div>
+                    <div className="text-[12.5px] text-muted mt-1 leading-snug">{d[1]}</div>
+                    {c?.done && c?.by && <div className="text-[11px] text-teal font-semibold mt-1.5">Ticked by {c.by} · {relTime(c.at)}</div>}
+                  </div>
+                </label>
+              )
+            })}
+          </div>
+        </div>
+
+        {/* Right column */}
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-2xl p-[22px]">
+            <h3 className="font-bold text-navy mb-4">Renewal details</h3>
+            <div className="flex mb-1"><ProgressBar pct={pct} className="!h-2.5" /></div>
+            <Meta k="Documents" v={`${done} of ${total} complete`} />
+            <Meta k="Attached files" v={`${linkedDocs.length}`} />
+            <Meta k="Status" v={<StatusBadge status={status} />} />
+            <Meta k="Expiry" v={fmtDate(acc.expires_at)} last />
+          </div>
+
+          {/* Attached documents */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-[22px]">
+            <h3 className="font-bold text-navy">Attached documents</h3>
+            <p className="text-[13px] text-muted mb-4">PDF only. Upload a new file or attach one already in your library — the same file can serve several accreditations.</p>
+
+            <input ref={fileInput} type="file" accept="application/pdf" multiple className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = '' }} />
+
+            <div className="flex gap-2 mb-3">
+              <button onClick={() => fileInput.current?.click()}
+                className="flex-1 bg-teal hover:bg-teal-soft text-white text-[13px] font-semibold py-2.5 rounded-[9px] transition-colors">
+                {uploading ? 'Uploading…' : 'Upload new PDF'}
+              </button>
+              <button onClick={() => setShowPicker((v) => !v)}
+                className="flex-1 border border-slate-300 hover:border-teal hover:text-teal text-navy text-[13px] font-semibold py-2.5 rounded-[9px] transition-colors">
+                Attach existing
+              </button>
+            </div>
+
+            <div
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => { e.preventDefault(); setDragOver(false); handleFiles(e.dataTransfer.files) }}
+              onClick={() => fileInput.current?.click()}
+              className={`border-2 border-dashed rounded-xl p-4 text-center text-[12.5px] cursor-pointer transition-colors mb-1 ${
+                dragOver ? 'border-teal bg-[#f0fafa] text-teal' : 'border-slate-200 text-muted hover:border-teal hover:bg-[#f0fafa] hover:text-teal'
+              }`}>
+              Drop a PDF here to upload
+            </div>
+            {uploadError && <p className="text-xs text-[#DC2626] mt-2">{uploadError}</p>}
+
+            {/* Picker: existing library documents */}
+            {showPicker && (
+              <div className="mt-3 border border-slate-200 rounded-[10px] overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 text-[11px] font-semibold text-muted uppercase tracking-wide">Your document library</div>
+                {available.length === 0 ? (
+                  <div className="px-3 py-3 text-[12.5px] text-muted">Nothing else in the library yet. Upload a new PDF above.</div>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto">
+                    {available.map((d) => (
+                      <button key={d.id} onClick={() => linkExisting(d.id)}
+                        className="w-full text-left px-3 py-2.5 border-b border-slate-100 last:border-0 hover:bg-slate-50 flex items-center gap-2">
+                        <span className="flex-1 text-[13px] font-medium text-navy truncate">📄 {d.title}</span>
+                        <span className="text-[11px] text-teal font-semibold">Attach</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Currently attached */}
+            <div className="mt-3.5 space-y-2">
+              {linkedDocs.length === 0 && <div className="text-[12.5px] text-muted px-0.5 py-1.5">No documents attached yet.</div>}
+              {linkedDocs.map((d) => (
+                <div key={d.link_id} className="flex items-center gap-2.5 px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-[9px] text-[13px]">
+                  <button onClick={() => openDoc(d.file_path)} className="flex-1 font-medium text-left truncate text-navy hover:text-teal">📄 {d.title}</button>
+                  <span className="text-[11px] text-muted whitespace-nowrap">{d.uploaded_by || ''}</span>
+                  <button onClick={() => unlink(d.link_id)} className="text-[#DC2626] font-semibold text-xs" title="Remove from this accreditation (keeps it in your library)">Detach</button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Notes */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-[22px]">
+            <h3 className="font-bold text-navy">Notes</h3>
+            <p className="text-[13px] text-muted mb-4">Reminders, contact details, renewal steps.</p>
+            <textarea value={notes} onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Renew via online portal, card on file ending 4471…"
+              className="w-full min-h-[120px] border border-slate-200 rounded-[10px] p-3 text-[13px] resize-y focus:outline-none focus:border-teal text-navy" />
+            <button onClick={saveNotes} disabled={savingNotes}
+              className={`text-white font-semibold text-[13px] px-[18px] py-2.5 rounded-[9px] mt-3 transition-colors ${notesSaved ? 'bg-[#16A34A]' : 'bg-teal hover:bg-teal-soft'}`}>
+              {notesSaved ? 'Saved ✓' : savingNotes ? 'Saving…' : 'Save notes'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function Meta({ k, v, last }) {
+  return (
+    <div className={`flex justify-between items-center py-2.5 text-[13px] ${last ? '' : 'border-b border-slate-200'}`}>
+      <span className="text-muted">{k}</span>
+      <span className="font-semibold text-navy">{v}</span>
+    </div>
+  )
+}

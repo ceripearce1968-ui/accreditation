@@ -1,0 +1,141 @@
+import { useState } from 'react'
+import { supabase } from '../lib/supabase'
+import { MEMBERSHIPS, ACCREDITATIONS, accreditationByKey, statusOf, fmtDate } from '../lib/data'
+import { Icon, StatusBadge } from '../components/ui'
+
+export function Memberships() {
+  return (
+    <div>
+      <div className="mb-7">
+        <h2 className="text-2xl font-extrabold tracking-tight text-navy">Members & Guarantees</h2>
+        <p className="text-muted text-sm mt-1">Bodies that authorise CP Retrofit to issue guarantees</p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {MEMBERSHIPS.map(([name, abbr, desc]) => (
+          <div key={name} className="bg-white border border-slate-200 rounded-2xl p-6">
+            <div className="w-[46px] h-[46px] rounded-xl bg-navy text-white flex items-center justify-center font-extrabold mb-3.5">{abbr}</div>
+            <h4 className="text-base font-bold text-navy mb-1.5">{name}</h4>
+            <p className="text-[13px] text-muted leading-relaxed">{desc}</p>
+            <div className="inline-block mt-3.5 text-[11px] font-bold text-teal bg-[#f0fafa] px-2.5 py-1.5 rounded-full">Active membership</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function Documents({ allDocuments, links, userLabel, refresh, onOpen }) {
+  const [busy, setBusy] = useState(false)
+
+  // for each document, which accreditations is it linked to?
+  const linksByDoc = {}
+  ;(links || []).forEach((l) => {
+    if (!linksByDoc[l.document_id]) linksByDoc[l.document_id] = []
+    linksByDoc[l.document_id].push(l.accreditation_key)
+  })
+
+  async function openDoc(path) {
+    const { data, error } = await supabase.storage.from('accreditation-docs').createSignedUrl(path, 60)
+    if (!error && data?.signedUrl) window.open(data.signedUrl, '_blank')
+  }
+
+  async function rename(doc) {
+    const title = prompt('Document name:', doc.title)
+    if (title == null || title.trim() === '' || title === doc.title) return
+    await supabase.from('documents').update({ title: title.trim() }).eq('id', doc.id)
+    refresh()
+  }
+
+  async function setExpiry(doc) {
+    const current = doc.expires_at || ''
+    const val = prompt('Expiry date (YYYY-MM-DD), or leave blank for none:', current)
+    if (val == null) return
+    await supabase.from('documents').update({ expires_at: val.trim() || null }).eq('id', doc.id)
+    refresh()
+  }
+
+  async function removeDoc(doc) {
+    const count = (linksByDoc[doc.id] || []).length
+    const msg = count > 0
+      ? `Delete "${doc.title}"? It is attached to ${count} accreditation${count > 1 ? 's' : ''} and will be removed from all of them. This cannot be undone.`
+      : `Delete "${doc.title}"? This cannot be undone.`
+    if (!confirm(msg)) return
+    setBusy(true)
+    await supabase.storage.from('accreditation-docs').remove([doc.file_path])
+    await supabase.from('documents').delete().eq('id', doc.id) // links cascade-delete
+    setBusy(false)
+    refresh()
+  }
+
+  const docs = allDocuments || []
+
+  return (
+    <div>
+      <div className="mb-7">
+        <h2 className="text-2xl font-extrabold tracking-tight text-navy">Documents</h2>
+        <p className="text-muted text-sm mt-1">Every PDF in one place. Upload once, attach to as many accreditations as it covers.</p>
+      </div>
+
+      {docs.length === 0 ? (
+        <div className="bg-white border border-slate-200 rounded-2xl p-16 text-center text-muted">
+          <Icon.Doc className="w-10 h-10 mx-auto mb-3 opacity-50" />
+          <div className="font-semibold text-navy mb-1">No documents yet</div>
+          <div className="text-[13px]">Open any accreditation and upload a PDF — it'll appear here, ready to reuse elsewhere.</div>
+        </div>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+          <table className="w-full">
+            <thead>
+              <tr className="bg-slate-50/60">
+                <Th>Document</Th><Th>Expiry</Th><Th>Attached to</Th><Th>Added by</Th><Th></Th>
+              </tr>
+            </thead>
+            <tbody>
+              {docs.map((d) => {
+                const accKeys = linksByDoc[d.id] || []
+                const exp = d.expires_at ? statusOf(d.expires_at) : null
+                return (
+                  <tr key={d.id} className="border-b border-slate-200 last:border-0">
+                    <td className="px-[18px] py-[14px]">
+                      <button onClick={() => openDoc(d.file_path)} className="text-sm font-semibold text-navy hover:text-teal text-left">📄 {d.title}</button>
+                      <div className="text-[11px] text-muted mt-0.5 truncate max-w-[220px]">{d.file_name}</div>
+                    </td>
+                    <td className="px-[18px] py-[14px]">
+                      {d.expires_at
+                        ? <span className="inline-flex flex-col gap-1"><span className="text-[13px] text-navy">{fmtDate(d.expires_at)}</span><StatusBadge status={exp} /></span>
+                        : <span className="text-[13px] text-muted">—</span>}
+                    </td>
+                    <td className="px-[18px] py-[14px]">
+                      {accKeys.length === 0
+                        ? <span className="text-[12.5px] text-muted">Not attached</span>
+                        : <div className="flex flex-wrap gap-1.5 max-w-[280px]">
+                            {accKeys.map((k) => (
+                              <button key={k} onClick={() => onOpen(k)}
+                                className="text-[11px] font-semibold bg-[#f0fafa] text-teal px-2 py-1 rounded-full hover:bg-teal hover:text-white transition-colors">
+                                {accreditationByKey(k)?.name || k}
+                              </button>
+                            ))}
+                          </div>}
+                    </td>
+                    <td className="px-[18px] py-[14px] text-[12.5px] text-muted">{d.uploaded_by || '—'}</td>
+                    <td className="px-[18px] py-[14px]">
+                      <div className="flex items-center gap-2.5 justify-end text-[12px] font-semibold">
+                        <button onClick={() => rename(d)} className="text-muted hover:text-navy">Rename</button>
+                        <button onClick={() => setExpiry(d)} className="text-muted hover:text-navy">Expiry</button>
+                        <button onClick={() => removeDoc(d)} disabled={busy} className="text-[#DC2626] hover:underline">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Th({ children }) {
+  return <th className="text-left text-[11px] font-semibold text-muted uppercase tracking-wide px-[18px] py-3.5 border-b border-slate-200">{children}</th>
+}
